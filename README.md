@@ -4,7 +4,7 @@ A Windows desktop utility that corrects or translates text selected in any appli
 
 ## Distribution status
 
-- This project currently provides source code only. There is no downloadable Windows installer (`.exe`/Setup) yet.
+- The Windows installer build configuration is in place, but no GitHub Release has been published yet.
 - The app uses Windows APIs for global keyboard shortcuts and clipboard access; macOS and Linux are not supported.
 - Each user must provide their own Gemini API key. No API key is included with the app.
 - An open-source license has not been selected yet. Add a `LICENSE` file before publishing the repository as an open-source project.
@@ -43,9 +43,9 @@ python -m pip install -r requirements.txt
 python grammar_checker.py
 ```
 
-The requirements install only the system-tray UI packages (`pystray` and `Pillow`); Gemini requests use Python's standard library, with no Google SDK.
+The requirements install the system-tray packages (`pystray`, `Pillow`) and Windows credential-storage integration (`keyring`). Gemini requests use Python's standard library; no Google SDK is used.
 
-> **No installer is available yet.** A future release can include a Windows installer under the repository's **Releases** page so users do not need to install Python or run commands.
+> **No installer has been released yet.** Once the Windows release workflow is pushed to GitHub, maintainers can publish an unsigned installer by pushing a version tag. Users will download it from the repository's **Releases** page and will not need to install Python.
 
 ## First-time setup
 
@@ -57,7 +57,7 @@ The settings dashboard opens when the app starts:
 4. Choose **Save and Start**. The dashboard closes and the app continues running in the Windows system tray.
 5. Find the assistant icon in the taskbar notification area (or the hidden-icons `^` menu). Left-click it to open the settings dashboard. Right-click it to pause/resume shortcuts or exit.
 
-Settings are saved in a `.env` file in the project folder. The API key is stored there as **plain text**, not encrypted. Do not share or upload this file. The project's `.gitignore` excludes `.env` and `venv/` from Git.
+The model preference is saved under `%LOCALAPPDATA%\LingoTap\settings.json`. The API key is saved in the current Windows user's Credential Manager, not in the installer or source repository. If you are upgrading from an older version, the dashboard can read the existing project `.env` key and save it to Credential Manager when you choose **Save and Start**. The old `.env` file is not deleted automatically; after confirming the new version works, remove the old key from that file and keep it private. The project's `.gitignore` excludes `.env` and `venv/` from Git.
 
 Gemini API usage, quotas, and charges depend on your Google account and project. A consumer Gemini subscription does not necessarily include Gemini API usage; check the terms and current limits for your API project.
 
@@ -80,15 +80,33 @@ Select the text before using a shortcut. Review the result in the popup before a
 
 - Selected text is sent directly to the Google Gemini API. This app does not use the company's LiteLLM gateway.
 - Do not put your API key in source code, screenshots, chat messages, or the public GitHub repository.
-- The `.env` file is plain text and should stay on your own computer.
+- New app settings use Windows Credential Manager and `%LOCALAPPDATA%`. An older development `.env` file may still contain a plain-text key; keep it private and never include it in a commit or installer.
 - The app uses Windows `RegisterHotKey` for shortcuts; it does not install a keyboard hook or keylogger.
 
 ## Troubleshooting
 
 - **A shortcut does nothing:** Make sure the app is running, select text first, and use one of the shortcuts listed above. Another app may already use the same shortcut.
-- **Connection error:** Reopen settings with `Ctrl+Shift+M`, check the API key and model, and try **Test Connection**. API errors are printed in the PowerShell window used to start the app.
+- **Connection error:** Reopen settings with `Ctrl+Shift+M`, check the API key and model, and try **Test Connection**. Request errors appear in a dialog.
 - **`503 UNAVAILABLE`:** The selected model may be temporarily busy. Try again later or select another model.
 - **`429` or a quota error:** Check your project's current usage and model limits in Google AI Studio. The app cannot display the total remaining quota for your Google project.
+
+## Maintainers: publish a Windows release
+
+The workflow at `.github/workflows/release-windows.yml` builds the app on a GitHub-hosted Windows runner. Run it manually from the GitHub **Actions** tab to create a test installer artifact without publishing a public release. Pushing a version tag builds the same **unsigned** installer and publishes it as a GitHub Release. The installer does not include `.env` or any user's API key.
+
+Before the first public release:
+
+1. Push the source code and workflow to the repository's default branch.
+2. Choose and add a `LICENSE` file; without one, people can view the code but do not receive an open-source reuse license.
+3. Test the installer on a clean Windows user account.
+4. When ready, create and push a version tag, for example:
+
+```powershell
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+Pushing a `v*` tag triggers a public GitHub Release with `LingoTap-Setup-Windows-x64.exe`. The installer is not code-signed, so Windows SmartScreen may show a warning.
 
 ## Contributing and license
 

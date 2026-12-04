@@ -1,3 +1,4 @@
 # Tray icon dependencies. Gemini API calls use Python's standard library.
 pystray>=0.19.5
 Pillow>=10.0
+keyring>=25.0

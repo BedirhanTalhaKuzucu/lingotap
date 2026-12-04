@@ -22,9 +22,16 @@ from tkinter import font as tkfont, ttk, messagebox
 import getpass
 import json
 from threading import Thread
+from queue import Empty, Queue
 import urllib.error
 import urllib.parse
 import urllib.request
+
+# A windowed Windows build has no console streams; keep print calls harmless.
+if sys.stdout is None:
+    sys.stdout = open(os.devnull, "w", encoding="utf-8")
+if sys.stderr is None:
+    sys.stderr = open(os.devnull, "w", encoding="utf-8")
 
 try:
     import pystray
@@ -33,6 +40,11 @@ except ImportError:
     pystray = None
     Image = None
     ImageDraw = None
+
+try:
+    import keyring
+except ImportError:
+    keyring = None
 
 # ── Ayarlar ──────────────────────────────────────────────────────────────────
 MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
@@ -57,6 +69,7 @@ TRAY_EXIT = 3
 _paused = False
 _main_thread_id = 0
 _tray_icon = None
+_tk_root = None
 
 SYSTEM_PROMPT_DE = """\
 Du bist ein reines Text-Korrektur- und Übersetzungstool. Du bist KEIN Chatbot und führst KEINE Gespräche.
@@ -153,18 +166,53 @@ def _load_project_env():
             os.environ[name] = value
 
 
+def _get_app_data_dir():
+    """Return the current user's writable LingoTap settings directory."""
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if not local_app_data:
+        local_app_data = os.path.join(os.path.expanduser("~"), "AppData", "Local")
+    return os.path.join(local_app_data, "LingoTap")
+
+
+def _load_user_settings():
+    """Load non-secret preferences from the user's LocalAppData folder."""
+    settings_path = os.path.join(_get_app_data_dir(), "settings.json")
+    try:
+        with open(settings_path, "r", encoding="utf-8") as settings_file:
+            settings = json.load(settings_file)
+        return settings if isinstance(settings, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _get_stored_api_key():
+    """Read the API key from Windows Credential Manager via keyring."""
+    if keyring is None:
+        return ""
+    try:
+        return keyring.get_password("LingoTap", "gemini-api-key") or ""
+    except Exception:
+        return ""
+
+
 def get_api_key():
-    """Anahtari once .env/ortamdan, yoksa terminalde gizli prompt ile al."""
+    """Read the key from the process environment, Credential Manager, or legacy .env."""
     global _api_key
     if _api_key is None:
-        _load_project_env()
-        _api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+        _api_key = (
+            os.environ.get("GEMINI_API_KEY")
+            or os.environ.get("GOOGLE_API_KEY")
+            or _get_stored_api_key()
+        )
+        if not _api_key:
+            _load_project_env()
+            _api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
     if not _api_key:
         try:
             _api_key = getpass.getpass("Gemini API anahtari (giris gizlidir): ").strip()
         except (EOFError, OSError) as e:
             raise RuntimeError(
-                ".env dosyasina GEMINI_API_KEY yazin veya uygulamayi interaktif terminalde baslatin."
+                "Ayar ekranina Gemini API anahtari girin veya GEMINI_API_KEY ortam degiskenini ayarlayin."
             ) from e
     if not _api_key:
         raise RuntimeError("Gemini API anahtari girilmedi.")
@@ -228,42 +276,92 @@ def call_gemini(
     return result
 
 
+def _call_gemini_with_waiting(text: str, system_prompt: str, hint: str, status_text: str) -> str:
+    """Run the API call in a worker while Tkinter animates a simple waiting window."""
+    if _tk_root is None:
+        return call_gemini(text, system_prompt=system_prompt, hint=hint)
+
+    results = Queue()
+    outcome = []
+    waiting = tk.Toplevel(_tk_root)
+    waiting.title("LingoTap")
+    waiting.resizable(False, False)
+    waiting.attributes("-topmost", True)
+
+    frame = ttk.Frame(waiting, padding=22)
+    frame.pack(fill="both", expand=True)
+    ttk.Label(frame, text="LingoTap", font=("Segoe UI", 14, "bold")).pack(anchor="w")
+    ttk.Label(frame, text=status_text, font=("Segoe UI", 10)).pack(anchor="w", pady=(8, 2))
+    ttk.Label(frame, text="Gemini'den yanıt bekleniyor…", font=("Segoe UI", 9)).pack(anchor="w")
+    progress = ttk.Progressbar(frame, mode="indeterminate", length=330)
+    progress.pack(fill="x", pady=(14, 0))
+    progress.start(12)
+
+    width, height = 390, 150
+    x = max(0, (_tk_root.winfo_screenwidth() - width) // 2)
+    y = max(0, (_tk_root.winfo_screenheight() - height) // 2)
+    waiting.geometry(f"{width}x{height}+{x}+{y}")
+    waiting.protocol("WM_DELETE_WINDOW", lambda: None)
+
+    def poll_result():
+        try:
+            result = results.get_nowait()
+        except Empty:
+            if waiting.winfo_exists():
+                waiting.after(100, poll_result)
+            return
+        progress.stop()
+        outcome.append(result)
+        waiting.destroy()
+
+    def request_model():
+        try:
+            results.put((True, call_gemini(text, system_prompt=system_prompt, hint=hint)))
+        except Exception as e:
+            results.put((False, e))
+
+    waiting.after(100, poll_result)
+    Thread(target=request_model, daemon=True).start()
+    _tk_root.wait_window(waiting)
+
+    if not outcome:
+        raise RuntimeError("Gemini isteği tamamlanmadan bekleme penceresi kapandı.")
+    ok, value = outcome[0]
+    if not ok:
+        raise value
+    return value
+
+
 def _save_project_settings(api_key: str, model: str):
-    """Gemini ayarlarini .env dosyasina yazar; diger satirlari korur."""
+    """Save the key to Windows Credential Manager and the model under LocalAppData."""
     global _api_key, MODEL
-    env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
-    settings = {"GEMINI_API_KEY": api_key.strip(), "GEMINI_MODEL": model.strip()}
-    output_lines = []
-    written = set()
+    if keyring is None:
+        raise RuntimeError("Credential Manager desteği için requirements.txt paketlerini kurun.")
 
-    if os.path.isfile(env_path):
-        with open(env_path, "r", encoding="utf-8") as env_file:
-            for line in env_file:
-                stripped = line.strip()
-                if not stripped or stripped.startswith("#") or "=" not in stripped:
-                    output_lines.append(line if line.endswith("\n") else line + "\n")
-                    continue
-                name = stripped.split("=", 1)[0].strip()
-                if name in settings:
-                    if name not in written:
-                        output_lines.append(f"{name}={settings[name]}\n")
-                        written.add(name)
-                else:
-                    output_lines.append(line if line.endswith("\n") else line + "\n")
+    api_key = api_key.strip()
+    model = model.strip()
+    app_data_dir = _get_app_data_dir()
+    os.makedirs(app_data_dir, exist_ok=True)
+    settings_path = os.path.join(app_data_dir, "settings.json")
+    temp_path = settings_path + ".tmp"
 
-    for name, value in settings.items():
-        if name not in written:
-            output_lines.append(f"{name}={value}\n")
+    with open(temp_path, "w", encoding="utf-8", newline="\n") as settings_file:
+        json.dump({"model": model}, settings_file, ensure_ascii=False, indent=2)
 
-    temp_path = env_path + ".tmp"
-    with open(temp_path, "w", encoding="utf-8", newline="\n") as env_file:
-        env_file.writelines(output_lines)
-    os.replace(temp_path, env_path)
+    try:
+        keyring.set_password("LingoTap", "gemini-api-key", api_key)
+        os.replace(temp_path, settings_path)
+    except Exception:
+        try:
+            if os.path.exists(temp_path):
+                os.remove(temp_path)
+        except OSError:
+            pass
+        raise
 
-    os.environ["GEMINI_API_KEY"] = settings["GEMINI_API_KEY"]
-    os.environ["GEMINI_MODEL"] = settings["GEMINI_MODEL"]
-    _api_key = settings["GEMINI_API_KEY"]
-    MODEL = settings["GEMINI_MODEL"]
+    os.environ["GEMINI_MODEL"] = model
+    _api_key = api_key
+    MODEL = model
 
 
 MODEL_CHOICES = (
@@ -276,11 +374,14 @@ MODEL_CHOICES = (
 def show_dashboard() -> bool:
     """Show the settings dashboard; return True when the user starts the hotkeys."""
     global MODEL
+    environment_model = os.environ.get("GEMINI_MODEL")
+    environment_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
     _load_project_env()
-    MODEL = os.environ.get("GEMINI_MODEL", MODEL)
-    initial_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY", "")
+    user_settings = _load_user_settings()
+    MODEL = environment_model or user_settings.get("model") or os.environ.get("GEMINI_MODEL", MODEL)
+    initial_key = environment_key or _get_stored_api_key() or os.environ.get("GEMINI_API_KEY", "") or os.environ.get("GOOGLE_API_KEY", "")
 
-    root = tk.Tk()
+    root = tk.Toplevel(_tk_root)
     root.title("LingoTap")
     root.resizable(False, False)
     width, height = 760, 540
@@ -321,46 +422,45 @@ def show_dashboard() -> bool:
     ttk.Label(settings_card, text="Sağlayıcı").grid(row=0, column=0, sticky="w")
     ttk.Label(settings_card, text="Google Gemini API").grid(row=1, column=0, sticky="w", pady=(3, 12))
     ttk.Label(settings_card, text="Model").grid(row=2, column=0, sticky="w")
-    model_var = tk.StringVar(value=MODEL)
     model_values = list(MODEL_CHOICES)
     if MODEL not in model_values:
         model_values.insert(0, MODEL)
-    model_box = ttk.Combobox(
-        settings_card, textvariable=model_var, values=model_values, state="readonly"
-    )
+    model_box = ttk.Combobox(settings_card, values=model_values, state="readonly")
+    model_box.set(MODEL)
     model_box.grid(row=3, column=0, sticky="ew", pady=(4, 14))
 
     ttk.Label(settings_card, text="API anahtarı").grid(row=4, column=0, sticky="w")
-    key_var = tk.StringVar(value=initial_key)
     key_row = ttk.Frame(settings_card)
     key_row.grid(row=5, column=0, sticky="ew", pady=(4, 5))
     key_row.columnconfigure(0, weight=1)
-    key_entry = ttk.Entry(key_row, textvariable=key_var, show="*")
+    key_entry = ttk.Entry(key_row, show="*")
+    key_entry.insert(0, initial_key)
     key_entry.grid(row=0, column=0, sticky="ew")
-    show_key_var = tk.BooleanVar(value=False)
+    key_visibility = {"show": False}
 
     def toggle_key_visibility():
-        key_entry.configure(show="" if show_key_var.get() else "*")
+        key_visibility["show"] = not key_visibility["show"]
+        key_entry.configure(show="" if key_visibility["show"] else "*")
 
     ttk.Checkbutton(
-        key_row, text="Göster", variable=show_key_var, command=toggle_key_visibility
+        key_row, text="Göster", command=toggle_key_visibility
     ).grid(row=0, column=1, padx=(8, 0))
     ttk.Label(
         settings_card,
-        text="Anahtar bu bilgisayardaki .env dosyasına kaydedilir. Dosyayı paylaşmayın.",
+        text="API anahtarı Windows Credential Manager'da saklanır. Model ayarı %LOCALAPPDATA%\\LingoTap altında tutulur.",
         style="DashboardHint.TLabel",
         wraplength=390,
     ).grid(row=6, column=0, sticky="w", pady=(2, 14))
 
     status_card = ttk.LabelFrame(frame, text="Bağlantı durumu", style="DashboardCard.TLabelframe")
     status_card.grid(row=1, column=1, sticky="nsew", padx=(10, 0))
-    status_var = tk.StringVar(value="Henüz test edilmedi")
-    ttk.Label(
+    status_label = ttk.Label(
         status_card,
-        textvariable=status_var,
+        text="Henüz test edilmedi",
         wraplength=245,
         justify="left",
-    ).pack(anchor="w", fill="x")
+    )
+    status_label.pack(anchor="w", fill="x")
     ttk.Separator(status_card).pack(fill="x", pady=14)
     ttk.Label(status_card, text="Kullanım kısayolları", font=("Segoe UI", 10, "bold")).pack(anchor="w")
     ttk.Label(status_card, text="Ctrl+Shift+D  Düzelt / TR→DE", wraplength=245).pack(anchor="w", pady=(8, 0))
@@ -382,15 +482,29 @@ def show_dashboard() -> bool:
 
     def finish_test(ok: bool, detail: str):
         test_button.configure(state="normal")
-        status_var.set(detail if ok else "Bağlantı başarısız. Ayrıntı uyarı penceresinde.")
+        status_label.configure(text=detail if ok else "Bağlantı başarısız. Ayrıntı uyarı penceresinde.")
         if ok:
             messagebox.showinfo("Bağlantı başarılı", detail, parent=root)
         else:
             messagebox.showerror("Bağlantı hatası", detail, parent=root)
 
+    test_results = Queue()
+
+    def poll_test_result():
+        try:
+            result = test_results.get_nowait()
+        except Empty:
+            try:
+                if root.winfo_exists():
+                    root.after(100, poll_test_result)
+            except tk.TclError:
+                pass
+            return
+        finish_test(*result)
+
     def test_connection():
-        key = key_var.get().strip()
-        model = model_var.get().strip()
+        key = key_entry.get().strip()
+        model = model_box.get().strip()
         if not key:
             messagebox.showwarning("Anahtar gerekli", "Gemini API anahtarını girin.", parent=root)
             return
@@ -399,7 +513,8 @@ def show_dashboard() -> bool:
             return
 
         test_button.configure(state="disabled")
-        status_var.set("Bağlantı test ediliyor…")
+        status_label.configure(text="Bağlantı test ediliyor…")
+        root.after(100, poll_test_result)
 
         def request_test():
             try:
@@ -413,10 +528,7 @@ def show_dashboard() -> bool:
                 result = (True, f"{model} modeliyle bağlantı başarılı.")
             except Exception as e:
                 result = (False, str(e))
-            try:
-                root.after(0, lambda: finish_test(*result))
-            except tk.TclError:
-                pass
+            test_results.put(result)
 
         Thread(target=request_test, daemon=True).start()
 
@@ -426,8 +538,8 @@ def show_dashboard() -> bool:
     test_button.grid(row=0, column=0, sticky="w")
 
     def save_and_start():
-        key = key_var.get().strip()
-        model = model_var.get().strip()
+        key = key_entry.get().strip()
+        model = model_box.get().strip()
         if not key:
             messagebox.showwarning("Anahtar gerekli", "Gemini API anahtarını girin.", parent=root)
             return
@@ -436,7 +548,7 @@ def show_dashboard() -> bool:
             return
         try:
             _save_project_settings(key, model)
-        except OSError as e:
+        except Exception as e:
             messagebox.showerror("Ayarlar kaydedilemedi", str(e), parent=root)
             return
         started["value"] = True
@@ -449,7 +561,7 @@ def show_dashboard() -> bool:
         footer, text="Kapat", command=root.destroy, style="DashboardFooter.TButton"
     ).grid(row=0, column=1, padx=(0, 8), sticky="e")
 
-    root.mainloop()
+    _tk_root.wait_window(root)
     return started["value"]
 
 
@@ -508,17 +620,19 @@ def _update_tray_status():
 
 def correct_grammar(text: str, hint: str = None) -> str:
     """Gramer düzeltme / TR→DE çeviri (varsayılan Ctrl+Shift+D davranışı)."""
-    return call_gemini(text, system_prompt=SYSTEM_PROMPT_DE, hint=hint)
+    return _call_gemini_with_waiting(
+        text, SYSTEM_PROMPT_DE, hint, "Metin düzeltiliyor veya Almancaya çevriliyor..."
+    )
 
 
 def translate_to_english(text: str, hint: str = None) -> str:
     """TR→EN çeviri (Ctrl+Shift+D + =en)."""
-    return call_gemini(text, system_prompt=SYSTEM_PROMPT_EN, hint=hint)
+    return _call_gemini_with_waiting(text, SYSTEM_PROMPT_EN, hint, "İngilizceye çevriliyor...")
 
 
 def translate_to_turkish(text: str, hint: str = None) -> str:
     """DE/EN→TR çeviri (Ctrl+Shift+S)."""
-    return call_gemini(text, system_prompt=SYSTEM_PROMPT_TR, hint=hint)
+    return _call_gemini_with_waiting(text, SYSTEM_PROMPT_TR, hint, "Türkçeye çevriliyor...")
 
 
 # ── Clipboard (native, 64-bit safe) ────────────────────────────────────────
@@ -703,7 +817,7 @@ class GrammarPopup:
         self._build()
 
     def _build(self):
-        self.root = tk.Tk()
+        self.root = tk.Toplevel(_tk_root)
         self.root.title("Gramer Duzeltici")
         self.root.configure(bg=self.BG)
         self.root.attributes("-topmost", True)
@@ -978,7 +1092,7 @@ class GrammarPopup:
         self.root.destroy()
 
     def show(self) -> bool:
-        self.root.mainloop()
+        _tk_root.wait_window(self.root)
         return self.accepted
 
 
@@ -1050,6 +1164,7 @@ def on_grammar_hotkey():
             target = "de"
     except Exception as e:
         print(f"[Hata] API hatasi: {e}", file=sys.stderr)
+        messagebox.showerror("Gemini API hatası", str(e), parent=_tk_root)
         clipboard_set(old_clipboard)
         return
 
@@ -1071,6 +1186,7 @@ def on_translate_hotkey():
         corrected = translate_to_turkish(text)
     except Exception as e:
         print(f"[Hata] API hatasi: {e}", file=sys.stderr)
+        messagebox.showerror("Gemini API hatası", str(e), parent=_tk_root)
         clipboard_set(old_clipboard)
         return
 
@@ -1079,18 +1195,27 @@ def on_translate_hotkey():
 
 
 def main():
-    global _main_thread_id, _tray_icon, _paused
+    global _main_thread_id, _tray_icon, _paused, _tk_root
 
-    if pystray is None or Image is None or ImageDraw is None:
+    # Keep one Tcl/Tk interpreter alive for the whole app; dashboards/popups are Toplevels.
+    _tk_root = tk.Tk()
+    _tk_root.withdraw()
+
+    if pystray is None or Image is None or ImageDraw is None or keyring is None:
         messagebox.showerror(
-            "Tepsi desteği eksik",
-            "Sistem tepsisi için gerekli paketler kurulu değil.\n\n"
+            "Gerekli paketler eksik",
+            "Tepsi simgesi ve güvenli ayar saklama paketleri kurulu değil.\n\n"
             "PowerShell'de şu komutu çalıştırın:\n"
             "python -m pip install -r requirements.txt",
+            parent=_tk_root,
         )
+        _tk_root.destroy()
+        _tk_root = None
         return
 
     if not show_dashboard():
+        _tk_root.destroy()
+        _tk_root = None
         return
 
     print("=" * 50)
@@ -1108,20 +1233,32 @@ def main():
         print("\nGemini API anahtari alindi; baglanti ilk istekte dogrulanacak.\n")
     except Exception as e:
         print(f"\nGemini API anahtar hatasi: {e}", file=sys.stderr)
-        sys.exit(1)
+        messagebox.showerror("Gemini API anahtar hatası", str(e), parent=_tk_root)
+        _tk_root.destroy()
+        _tk_root = None
+        return
 
     user32 = ctypes.windll.user32
     mods = MOD_CTRL | MOD_SHIFT | MOD_NOREPEAT
 
     if not user32.RegisterHotKey(None, HOTKEY_GRAMMAR, mods, VK_D):
-        print("HATA: Ctrl+Shift+D kaydedilemedi.", file=sys.stderr)
-        sys.exit(1)
+        messagebox.showerror("Kısayol kullanılamıyor", "Ctrl+Shift+D kaydedilemedi.", parent=_tk_root)
+        _tk_root.destroy()
+        _tk_root = None
+        return
     if not user32.RegisterHotKey(None, HOTKEY_TRANSLATE, mods, VK_S):
-        print("HATA: Ctrl+Shift+S kaydedilemedi.", file=sys.stderr)
-        sys.exit(1)
+        user32.UnregisterHotKey(None, HOTKEY_GRAMMAR)
+        messagebox.showerror("Kısayol kullanılamıyor", "Ctrl+Shift+S kaydedilemedi.", parent=_tk_root)
+        _tk_root.destroy()
+        _tk_root = None
+        return
     if not user32.RegisterHotKey(None, HOTKEY_QUIT, mods, VK_Q):
-        print("HATA: Ctrl+Shift+Q kaydedilemedi.", file=sys.stderr)
-        sys.exit(1)
+        user32.UnregisterHotKey(None, HOTKEY_GRAMMAR)
+        user32.UnregisterHotKey(None, HOTKEY_TRANSLATE)
+        messagebox.showerror("Kısayol kullanılamıyor", "Ctrl+Shift+Q kaydedilemedi.", parent=_tk_root)
+        _tk_root.destroy()
+        _tk_root = None
+        return
 
     settings_registered = bool(user32.RegisterHotKey(None, HOTKEY_SETTINGS, mods, VK_M))
     if not settings_registered:
@@ -1175,6 +1312,12 @@ def main():
             _tray_icon.stop()
             _tray_icon = None
         _main_thread_id = 0
+        if _tk_root is not None:
+            try:
+                _tk_root.destroy()
+            except tk.TclError:
+                pass
+            _tk_root = None
 
 
 if __name__ == "__main__":
